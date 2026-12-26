@@ -1,0 +1,113 @@
+import React, { useState } from 'react';
+import { Copy, Check } from 'lucide-react';
+import { buildProductionPitch } from '../utils/emailExtractor';
+import type { BandRecord } from '../types/band';
+
+interface OutreachTemplateViewProps {
+  studioName: string;
+  onChangeStudioName: (name: string) => void;
+  sampleBand: BandRecord;
+}
+
+export const OutreachTemplateView: React.FC<OutreachTemplateViewProps> = ({
+  studioName,
+  onChangeStudioName,
+  sampleBand,
+}) => {
+  const [lang, setLang] = useState<'fr' | 'nl' | 'en'>('fr');
+  const [copied, setCopied] = useState(false);
+
+  const preview = buildProductionPitch(sampleBand, studioName, lang);
+
+  const handleCopy = async () => {
+    await navigator.clipboard.writeText(`Objet: ${preview.subject}\n\n${preview.body}`);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <h2 className="text-lg font-bold text-slate-900">Paramètres de votre studio</h2>
+        <p className="text-xs text-slate-600 leading-relaxed">
+          Personnalisez le nom de votre studio ou activité de production musicale. Il est automatiquement
+          injecté dans les propositions générées depuis chaque fiche groupe.
+        </p>
+
+        <div>
+          <label htmlFor="studio-name-input" className="block text-xs font-medium text-slate-700 mb-1">
+            Nom du studio / producteur
+          </label>
+          <input
+            id="studio-name-input"
+            type="text"
+            value={studioName}
+            onChange={(e) => onChangeStudioName(e.target.value)}
+            placeholder="Ex : Blackwood Audio / Studio Val"
+            className="w-full px-3 py-2 text-sm border border-slate-200 rounded-md focus:outline-none focus:border-[#B91C1C]"
+          />
+        </div>
+
+        <div className="pt-3 border-t border-slate-200 space-y-2 text-xs text-slate-600">
+          <div className="font-semibold text-slate-900">Conseils de prospection Belgique</div>
+          <p>
+            • Privilégiez d’abord les contacts <span className="font-medium text-slate-800">Groupe / Direct</span>{' '}
+            (Bandcamp, VI.BE, Gmail) pour proposer mixage, mastering ou production complète.
+          </p>
+          <p>
+            • Pour les groupes en Flandre, un premier contact en néerlandais ou en anglais augmente fortement le
+            taux de réponse.
+          </p>
+          <p>
+            • Joignez toujours 2 liens maximum vers vos meilleures références rock/metal plutôt qu’un long
+            catalogue.
+          </p>
+        </div>
+      </div>
+
+      <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">Aperçu du modèle d’email</h2>
+            <p className="text-xs text-slate-500">
+              Exemple appliqué au groupe {sampleBand.name} ({sampleBand.city})
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            {(['fr', 'nl', 'en'] as const).map((code) => (
+              <button
+                key={code}
+                type="button"
+                onClick={() => setLang(code)}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors uppercase ${
+                  lang === code ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {code === 'fr' ? 'Français' : code === 'nl' ? 'Nederlands' : 'English'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-lg p-5 bg-[#F8F9FA] space-y-3">
+          <div className="text-sm font-semibold text-slate-900">Objet : {preview.subject}</div>
+          <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-700">
+            {preview.body}
+          </pre>
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copied ? 'Modèle copié' : 'Copier le modèle'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

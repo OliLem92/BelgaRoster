@@ -1,0 +1,894 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Download,
+  Upload,
+  Plus,
+  Search,
+  Copy,
+  Check,
+  ExternalLink,
+  FileSpreadsheet,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type {
+  BandRecord,
+  BandTier,
+  GenreCategory,
+  OutreachStatus,
+  RegionBelgium,
+} from './types/band';
+import { VERIFIED_BELGIAN_BANDS } from './data/verifiedBelgianBands';
+import { filterBands, isRockOrMetalGenre, sortBandsWithRockMetalPriority } from './utils/emailExtractor';
+import { exportBandsToCsv, exportBandsToExcel, parseImportedSpreadsheet } from './utils/excelExport';
+import { BandDetailDrawer } from './components/BandDetailDrawer';
+import { AddBandModal } from './components/AddBandModal';
+import { WebDiscoveryPanel } from './components/WebDiscoveryPanel';
+import { OutreachTemplateView } from './components/OutreachTemplateView';
+
+type ActiveTab = 'database' | 'discover' | 'template';
+
+const STORAGE_KEY = 'belgaroster_bands_v4';
+const STUDIO_NAME_KEY = 'belgaroster_studio_name';
+
+const GENRE_OPTIONS: Array<GenreCategory | 'Tous'> = [
+  'Tous',
+  'Metal',
+  'Rock',
+  'Punk / Hardcore',
+  'Indie / Alt',
+  'Electro',
+  'Hip-Hop',
+  'Jazz / Fusion',
+  'Pop / Chanson',
+];
+
+const REGION_OPTIONS: Array<RegionBelgium | 'Toutes'> = [
+  'Toutes',
+  'Flandre',
+  'Wallonie',
+  'Bruxelles',
+  'Belgique',
+];
+
+const STATUS_OPTIONS: Array<OutreachStatus | 'Tous'> = [
+  'Tous',
+  'À contacter',
+  'Contacté',
+  'Relance',
+  'En discussion',
+  'Client',
+  'Archivé',
+];
+
+const TIER_OPTIONS: Array<BandTier | 'Tous'> = [
+  'Tous',
+  'Amateur / Émergent',
+  'Semi-Pro / Indé',
+  'Établi / Agence',
+];
+
+const STATUS_TEXT_COLOR: Record<OutreachStatus, string> = {
+  'À contacter': 'text-slate-800',
+  Contacté: 'text-amber-700',
+  Relance: 'text-orange-700',
+  'En discussion': 'text-blue-700',
+  Client: 'text-emerald-700',
+  Archivé: 'text-slate-400',
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('database');
+  const [bands, setBands] = useState<BandRecord[]>(() => {
+    try {
+      const cached = localStorage.getItem(STORAGE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as BandRecord[];
+        if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((b) => Boolean(b.tier))) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore cache error
+    }
+    return sortBandsWithRockMetalPriority(VERIFIED_BELGIAN_BANDS);
+  });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  // Filters
+  const [search, setSearch] = useState('');
+  const [rockMetalOnly, setRockMetalOnly] = useState(false);
+  const [genreFilter, setGenreFilter] = useState<string>('Tous');
+  const [tierFilter, setTierFilter] = useState<string>('Tous');
+  const [regionFilter, setRegionFilter] = useState<string>('Toutes');
+  const [statusFilter, setStatusFilter] = useState<string>('Tous');
+
+  // UI state
+  const [selectedBandId, setSelectedBandId] = useState<string | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [quickAddPrefill, setQuickAddPrefill] = useState<{ email: string; url: string }>({
+    email: '',
+    url: '',
+  });
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState('');
+  const [importingFile, setImportingFile] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [studioName, setStudioName] = useState(() => {
+    return localStorage.getItem(STUDIO_NAME_KEY) || 'Mon Studio de Production';
+  });
+
+  useEffect(() => {
+    localStorage.setItem(STUDIO_NAME_KEY, studioName);
+  }, [studioName]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadBands() {
+      try {
+        const res = await fetch('/api/bands');
+        if (!res.ok) throw new Error('Erreur serveur');
+        const data = (await res.json()) as { bands?: BandRecord[] };
+        if (!cancelled && Array.isArray(data.bands) && data.bands.length > 0) {
+          setBands(data.bands);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(data.bands));
+        }
+      } catch {
+        if (!cancelled) {
+          setError('');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    loadBands();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persistLocal = (nextBands: BandRecord[]) => {
+    setBands(nextBands);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextBands));
+    } catch {
+      // Ignore quota errors
+    }
+  };
+
+  const handleUpdateBand = async (id: string, patch: Partial<BandRecord>) => {
+    const optimistic = bands.map((b) => (b.id === id ? { ...b, ...patch } : b));
+    persistLocal(optimistic);
+    try {
+      const res = await fetch(`/api/bands/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { bands?: BandRecord[] };
+        if (data.bands) persistLocal(data.bands);
+      }
+    } catch {
+      // Optimistic local state remains
+    }
+  };
+
+  const handleAddBand = async (newBand: Partial<BandRecord>) => {
+    const res = await fetch('/api/bands', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newBand),
+    });
+    if (!res.ok) throw new Error('Erreur ajout');
+    const data = (await res.json()) as { bands: BandRecord[] };
+    persistLocal(data.bands);
+  };
+
+  const handleImportCandidates = async (items: Partial<BandRecord>[]): Promise<number> => {
+    const res = await fetch('/api/bands/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    });
+    if (!res.ok) throw new Error('Erreur import');
+    const data = (await res.json()) as { addedCount: number; bands: BandRecord[] };
+    persistLocal(data.bands);
+    return data.addedCount;
+  };
+
+  const handleDeleteBand = async (id: string) => {
+    const optimistic = bands.filter((b) => b.id !== id);
+    persistLocal(optimistic);
+    try {
+      const res = await fetch(`/api/bands/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (res.ok) {
+        const data = (await res.json()) as { bands?: BandRecord[] };
+        if (data.bands) persistLocal(data.bands);
+      }
+    } catch {
+      // Optimistic remains
+    }
+  };
+
+  const filteredBands = useMemo(() => {
+    return filterBands(bands, {
+      search,
+      genre: genreFilter,
+      tier: tierFilter,
+      region: regionFilter,
+      status: statusFilter,
+      rockMetalOnly,
+    });
+  }, [bands, search, genreFilter, tierFilter, regionFilter, statusFilter, rockMetalOnly]);
+
+  const stats = useMemo(() => {
+    const rockMetalCount = bands.filter((b) => isRockOrMetalGenre(b.genre)).length;
+    const emergingCount = bands.filter((b) => b.tier === 'Amateur / Émergent').length;
+    const readyCount = bands.filter((b) => b.status === 'À contacter').length;
+    return {
+      total: bands.length,
+      rockMetal: rockMetalCount,
+      emerging: emergingCount,
+      ready: readyCount,
+    };
+  }, [bands]);
+
+  const selectedBand = useMemo(
+    () => bands.find((b) => b.id === selectedBandId) ?? null,
+    [bands, selectedBandId]
+  );
+
+  const handleCopyRowEmail = async (e: React.MouseEvent, band: BandRecord) => {
+    e.stopPropagation();
+    await navigator.clipboard.writeText(band.email);
+    setCopiedId(band.id);
+    setTimeout(() => setCopiedId(null), 1500);
+  };
+
+  const handleExportExcel = () => {
+    const target = filteredBands.length > 0 ? filteredBands : bands;
+    exportBandsToExcel(target, 'groupes_belges_prospection.xlsx');
+    setExportNotice(`Fichier Excel (.xlsx) exporté avec ${target.length} groupes.`);
+    setTimeout(() => setExportNotice(''), 3500);
+  };
+
+  const handleExportCsv = () => {
+    const target = filteredBands.length > 0 ? filteredBands : bands;
+    exportBandsToCsv(target, 'groupes_belges_prospection.csv');
+    setExportNotice(`Fichier CSV exporté avec ${target.length} groupes.`);
+    setTimeout(() => setExportNotice(''), 3500);
+  };
+
+  const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportingFile(true);
+    setError('');
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsedItems = parseImportedSpreadsheet(buffer, file.name);
+      if (parsedItems.length === 0) {
+        setError('Aucun groupe avec une adresse email valide n’a été détecté dans ce fichier.');
+        return;
+      }
+      const res = await fetch('/api/bands/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: parsedItems, mergeUpdates: true }),
+      });
+      if (!res.ok) throw new Error('Erreur import fichier');
+      const data = (await res.json()) as {
+        addedCount: number;
+        updatedCount?: number;
+        bands: BandRecord[];
+      };
+      persistLocal(data.bands);
+      const updated = data.updatedCount ?? 0;
+      setExportNotice(
+        `Import terminé : ${data.addedCount} ajouté(s)${updated > 0 ? `, ${updated} mis à jour` : ''}.`
+      );
+      setTimeout(() => setExportNotice(''), 4500);
+    } catch {
+      setError('Impossible de lire ce fichier Excel ou CSV.');
+    } finally {
+      setImportingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const resetFilters = () => {
+    setSearch('');
+    setRockMetalOnly(false);
+    setGenreFilter('Tous');
+    setTierFilter('Tous');
+    setRegionFilter('Toutes');
+    setStatusFilter('Tous');
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F8F9FA] text-[#0F172A] flex flex-col">
+      {/* Top Bar Contract: 3 zones separated by gap-8 */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab('database');
+            }}
+            className="font-display text-xl font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          >
+            BelgaRoster
+          </a>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium" aria-label="Navigation principale">
+            <button
+              type="button"
+              onClick={() => setActiveTab('database')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                activeTab === 'database'
+                  ? 'text-slate-900 border-[#B91C1C]'
+                  : 'text-slate-600 border-transparent hover:text-slate-900'
+              }`}
+            >
+              Base de données
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('discover')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                activeTab === 'discover'
+                  ? 'text-slate-900 border-[#B91C1C]'
+                  : 'text-slate-600 border-transparent hover:text-slate-900'
+              }`}
+            >
+              Analyse Internet
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('template')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 ${
+                activeTab === 'template'
+                  ? 'text-slate-900 border-[#B91C1C]'
+                  : 'text-slate-600 border-transparent hover:text-slate-900'
+              }`}
+            >
+              Modèle d’email
+            </button>
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#B91C1C] rounded-lg hover:bg-[#991B1B] transition-colors whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Exporter Excel (.xlsx)
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile navigation row */}
+        <div className="md:hidden border-t border-slate-200 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium">
+          <button
+            type="button"
+            onClick={() => setActiveTab('database')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              activeTab === 'database' ? 'text-[#B91C1C] font-semibold' : 'text-slate-600'
+            }`}
+          >
+            Base de données
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('discover')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              activeTab === 'discover' ? 'text-[#B91C1C] font-semibold' : 'text-slate-600'
+            }`}
+          >
+            Analyse Internet
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('template')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              activeTab === 'template' ? 'text-[#B91C1C] font-semibold' : 'text-slate-600'
+            }`}
+          >
+            Modèle d’email
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-[1380px] w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {/* Page Heading + Export Notice */}
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div>
+            <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
+              Prospection des groupes belges amateurs &amp; semi-pro
+            </h1>
+            <p className="text-sm text-slate-600 mt-1">
+              Base d’adresses email directes issues de VI.BE, Court-Circuit et Bandcamp pour vos services de
+              production musicale — priorité Rock &amp; Metal.
+            </p>
+          </div>
+
+          {exportNotice && (
+            <div
+              role="status"
+              className="px-3.5 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md"
+            >
+              {exportNotice}
+            </div>
+          )}
+        </div>
+
+        {/* 4-column Summary Strip */}
+        <section
+          aria-label="Indicateurs de la base"
+          className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden"
+        >
+          <div className="bg-white p-4 sm:p-5">
+            <div className="text-xs font-medium text-slate-500">Groupes vérifiés</div>
+            <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+              {stats.total}
+            </div>
+          </div>
+          <div className="bg-white p-4 sm:p-5">
+            <div className="text-xs font-medium text-slate-500">Rock · Metal · Punk</div>
+            <div className="text-2xl font-bold font-mono tabular-nums text-[#B91C1C] mt-1">
+              {stats.rockMetal}
+            </div>
+          </div>
+          <div className="bg-white p-4 sm:p-5">
+            <div className="text-xs font-medium text-slate-500">Amateurs &amp; Émergents</div>
+            <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+              {stats.emerging}
+            </div>
+          </div>
+          <div className="bg-white p-4 sm:p-5">
+            <div className="text-xs font-medium text-slate-500">À contacter</div>
+            <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+              {stats.ready}
+            </div>
+          </div>
+        </section>
+
+        {activeTab === 'database' && (
+          <section className="space-y-4">
+            {/* Filter & Action Toolbar */}
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
+                  <div className="relative flex-1 max-w-md">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="search"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="Rechercher un groupe, une ville, un email..."
+                      aria-label="Rechercher dans la base"
+                      className="w-full pl-9 pr-3 py-2 text-sm bg-[#F8F9FA] border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-[#B91C1C]"
+                    />
+                  </div>
+
+                  {/* Segmented Priority Switch */}
+                  <div className="inline-flex items-center p-1 bg-slate-100 rounded-lg shrink-0 self-start">
+                    <button
+                      type="button"
+                      onClick={() => setRockMetalOnly(false)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        !rockMetalOnly
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Tous les genres
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRockMetalOnly(true)}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        rockMetalOnly
+                          ? 'bg-white text-[#B91C1C] shadow-xs font-semibold'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Priorité Rock &amp; Metal
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    onChange={handleFileImport}
+                    aria-label="Importer un fichier Excel ou CSV"
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={importingFile}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {importingFile ? 'Import...' : 'Importer Excel / CSV'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Exporter CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Ajouter un groupe
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex items-center gap-1.5 text-slate-500">
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Filtres :</span>
+                </div>
+
+                <select
+                  aria-label="Filtrer par genre"
+                  value={genreFilter}
+                  onChange={(e) => setGenreFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-[#F8F9FA] border border-slate-200 rounded-md focus:outline-none focus:border-[#B91C1C]"
+                >
+                  {GENRE_OPTIONS.map((g) => (
+                    <option key={g} value={g}>
+                      {g === 'Tous' ? 'Genre : Tous' : g}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filtrer par niveau"
+                  value={tierFilter}
+                  onChange={(e) => setTierFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-[#F8F9FA] border border-slate-200 rounded-md focus:outline-none focus:border-[#B91C1C]"
+                >
+                  {TIER_OPTIONS.map((t) => (
+                    <option key={t} value={t}>
+                      {t === 'Tous' ? 'Niveau : Tous' : t}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filtrer par région"
+                  value={regionFilter}
+                  onChange={(e) => setRegionFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-[#F8F9FA] border border-slate-200 rounded-md focus:outline-none focus:border-[#B91C1C]"
+                >
+                  {REGION_OPTIONS.map((r) => (
+                    <option key={r} value={r}>
+                      {r === 'Toutes' ? 'Région : Toutes' : r}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filtrer par statut"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="px-2.5 py-1.5 text-xs bg-[#F8F9FA] border border-slate-200 rounded-md focus:outline-none focus:border-[#B91C1C]"
+                >
+                  {STATUS_OPTIONS.map((s) => (
+                    <option key={s} value={s}>
+                      {s === 'Tous' ? 'Statut : Tous' : s}
+                    </option>
+                  ))}
+                </select>
+
+                <span className="ml-auto font-mono tabular-nums text-slate-500">
+                  {filteredBands.length} / {bands.length} affichés
+                </span>
+              </div>
+            </div>
+
+            {error && (
+              <div role="alert" className="p-4 text-sm text-red-800 bg-red-50 border border-red-200 rounded-xl">
+                {error}
+              </div>
+            )}
+
+            {/* High-Density Data Table + Mobile List */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              {loading && bands.length === 0 ? (
+                <div className="p-8 space-y-3">
+                  {[1, 2, 3, 4, 5].map((i) => (
+                    <div key={i} className="h-10 bg-slate-100 rounded animate-pulse" />
+                  ))}
+                </div>
+              ) : filteredBands.length === 0 ? (
+                <div className="p-10 text-center space-y-3">
+                  <p className="text-sm font-medium text-slate-900">
+                    Aucun groupe ne correspond à vos filtres actuels.
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Réinitialisez les filtres ou lancez une nouvelle analyse sur Internet pour enrichir la base.
+                  </p>
+                  <div className="flex items-center justify-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={resetFilters}
+                      className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50"
+                    >
+                      Réinitialiser les filtres
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('discover')}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-[#B91C1C] rounded-md hover:bg-[#991B1B]"
+                    >
+                      Rechercher sur Internet
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Mobile list view */}
+                  <div className="md:hidden divide-y divide-slate-200">
+                    {filteredBands.map((band) => (
+                      <div key={band.id} className="p-4 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900">{band.name}</div>
+                            <div className="text-xs text-slate-500">
+                              <span
+                                className={
+                                  isRockOrMetalGenre(band.genre)
+                                    ? 'text-[#B91C1C] font-medium'
+                                    : 'text-slate-600 font-medium'
+                                }
+                              >
+                                {band.genre}
+                              </span>
+                              <span aria-hidden="true"> · </span>
+                              <span>{band.city}</span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedBandId(band.id)}
+                            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded shrink-0"
+                          >
+                            Contacter
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 bg-[#F8F9FA] rounded-md px-2.5 py-1.5">
+                          <span className="font-mono text-xs text-slate-900 truncate">{band.email}</span>
+                          <button
+                            type="button"
+                            onClick={(e) => handleCopyRowEmail(e, band)}
+                            aria-label={`Copier l'email de ${band.name}`}
+                            className="p-1 text-slate-500 hover:text-slate-900 shrink-0"
+                          >
+                            {copiedId === band.id ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                          <span>
+                            {band.tier} · {band.contactRole}
+                          </span>
+                          <select
+                            aria-label={`Statut mobile de ${band.name}`}
+                            value={band.status}
+                            onChange={(e) =>
+                              handleUpdateBand(band.id, {
+                                status: e.target.value as OutreachStatus,
+                              })
+                            }
+                            className={`text-xs font-medium bg-transparent border border-slate-200 rounded px-2 py-1 ${
+                              STATUS_TEXT_COLOR[band.status]
+                            }`}
+                          >
+                            {STATUS_OPTIONS.filter((s) => s !== 'Tous').map((opt) => (
+                              <option key={opt} value={opt} className="text-slate-900">
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop table view */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-left border-collapse" data-testid="bands-table">
+                      <thead>
+                        <tr className="bg-[#F8F9FA] border-b border-slate-200 text-xs font-semibold text-slate-600">
+                          <th className="py-3 px-4">Groupe &amp; Style</th>
+                          <th className="py-3 px-4">Localisation</th>
+                          <th className="py-3 px-4">Email de contact</th>
+                          <th className="py-3 px-4">Niveau &amp; Contact</th>
+                          <th className="py-3 px-4">Source</th>
+                          <th className="py-3 px-4">Statut</th>
+                          <th className="py-3 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 text-sm">
+                        {filteredBands.map((band) => (
+                          <tr
+                            key={band.id}
+                            onClick={() => setSelectedBandId(band.id)}
+                            className="hover:bg-slate-50/90 transition-colors cursor-pointer"
+                          >
+                            <td className="py-2.5 px-4">
+                              <div className="font-semibold text-slate-900">{band.name}</div>
+                              <div className="text-xs text-slate-500">
+                                <span
+                                  className={
+                                    isRockOrMetalGenre(band.genre)
+                                      ? 'text-[#B91C1C] font-medium'
+                                      : 'text-slate-600 font-medium'
+                                  }
+                                >
+                                  {band.genre}
+                                </span>
+                                <span aria-hidden="true"> · </span>
+                                <span>{band.subgenre}</span>
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-4 text-xs text-slate-600 whitespace-nowrap">
+                              <span className="font-medium text-slate-800">{band.city}</span>
+                              <span aria-hidden="true"> · </span>
+                              <span>{band.region}</span>
+                            </td>
+
+                            <td className="py-2.5 px-4">
+                              <div className="inline-flex items-center gap-2">
+                                <span className="font-mono text-xs text-slate-900">{band.email}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleCopyRowEmail(e, band)}
+                                  aria-label={`Copier l'email de ${band.name}`}
+                                  className="p-1 text-slate-400 hover:text-slate-800 rounded"
+                                >
+                                  {copiedId === band.id ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-4 text-xs whitespace-nowrap">
+                              <div className="font-medium text-slate-800">{band.tier}</div>
+                              <div className="text-slate-500">{band.contactRole}</div>
+                            </td>
+
+                            <td className="py-2.5 px-4 text-xs whitespace-nowrap">
+                              {band.sourceUrl ? (
+                                <a
+                                  href={band.sourceUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 text-slate-600 hover:text-[#B91C1C] hover:underline"
+                                >
+                                  {band.sourceLabel}
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              ) : (
+                                <span className="text-slate-500">{band.sourceLabel}</span>
+                              )}
+                            </td>
+
+                            <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
+                              <select
+                                aria-label={`Statut de ${band.name}`}
+                                value={band.status}
+                                onChange={(e) =>
+                                  handleUpdateBand(band.id, {
+                                    status: e.target.value as OutreachStatus,
+                                  })
+                                }
+                                className={`text-xs font-medium bg-transparent border border-slate-200 rounded px-2 py-1 focus:outline-none focus:border-[#B91C1C] ${
+                                  STATUS_TEXT_COLOR[band.status]
+                                }`}
+                              >
+                                {STATUS_OPTIONS.filter((s) => s !== 'Tous').map((opt) => (
+                                  <option key={opt} value={opt} className="text-slate-900">
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+
+                            <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedBandId(band.id);
+                                }}
+                                className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 transition-colors"
+                              >
+                                Contacter
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          </section>
+        )}
+
+        {activeTab === 'discover' && (
+          <WebDiscoveryPanel
+            onImportCandidates={handleImportCandidates}
+            onSwitchToDb={() => setActiveTab('database')}
+            onQuickAdd={(email, url) => {
+              setQuickAddPrefill({ email, url });
+              setAddModalOpen(true);
+            }}
+          />
+        )}
+
+        {activeTab === 'template' && (
+          <OutreachTemplateView
+            studioName={studioName}
+            onChangeStudioName={setStudioName}
+            sampleBand={bands[0] ?? VERIFIED_BELGIAN_BANDS[0]}
+          />
+        )}
+      </main>
+
+      <footer className="border-t border-slate-200 bg-white py-4 px-6 text-xs text-slate-500">
+        <div className="max-w-[1380px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+          <span>BelgaRoster · Prospection studio de groupes belges</span>
+          <span>Données publiques issues de VI.BE, Court-Circuit, Bandcamp et pages officielles d’artistes</span>
+        </div>
+      </footer>
+
+      <BandDetailDrawer
+        band={selectedBand}
+        studioName={studioName}
+        onClose={() => setSelectedBandId(null)}
+        onUpdateBand={handleUpdateBand}
+        onDeleteBand={handleDeleteBand}
+      />
+
+      <AddBandModal
+        open={addModalOpen}
+        onClose={() => {
+          setAddModalOpen(false);
+          setQuickAddPrefill({ email: '', url: '' });
+        }}
+        onAddBand={handleAddBand}
+        initialEmail={quickAddPrefill.email}
+        initialUrl={quickAddPrefill.url}
+      />
+    </div>
+  );
+}

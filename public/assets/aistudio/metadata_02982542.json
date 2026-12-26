@@ -1,0 +1,8 @@
+{
+  "name": "Remix BelgaRoster",
+  "description": "Base de données et outil d\u0027analyse web d\u0027adresses email de groupes de musique belges (priorité rock/metal et tous genres) avec export Excel (.xlsx).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

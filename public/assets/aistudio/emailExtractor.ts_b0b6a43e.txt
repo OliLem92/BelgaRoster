@@ -1,0 +1,371 @@
+import type { BandRecord, BandTier, ContactRole, GenreCategory } from '../types/band.ts';
+
+const JUNK_EMAIL_PATTERNS = [
+  'noreply',
+  'no-reply',
+  'donotreply',
+  'wixpress.com',
+  'sentry.io',
+  'example.com',
+  'domain.com',
+  'email.com',
+  'yoursite.com',
+  'bandcamp.com',
+  'facebook.com',
+  'instagram.com',
+  'spotify.com',
+  'youtube.com',
+  'privacy@',
+  'abuse@',
+  'webmaster@',
+  'hostmaster@',
+  'postmaster@',
+  'gdpr@',
+  'dmca@',
+  'support@wix',
+  'wordpress@',
+  'squarespace.com',
+  '@vi.be',
+  'court-circuit.be',
+  'courtcircuit.be',
+  'court-circuit.band',
+  'musicbrainz.org',
+  'belgiumbooms.be',
+];
+
+const AGENCY_DOMAINS = [
+  'livenation.be',
+  'toutpartout.be',
+  'nadabooking.be',
+  'charmworks.net',
+  'fkpscorpio.be',
+  'odysseybooking.com',
+  'unchainedhq.com',
+  'lsagency.be',
+  'wastedtalent.be',
+];
+
+const JUNK_EXTENSIONS = /\.(png|jpe?g|gif|svg|webp|ico|css|js|woff2?|ttf|eot|mp3|wav)$/i;
+
+export function extractEmailsFromHtml(html: string): string[] {
+  if (!html) return [];
+
+  const found = new Set<string>();
+
+  const mailtoRegex = /mailto:([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})/gi;
+  let match: RegExpExecArray | null;
+  while ((match = mailtoRegex.exec(html)) !== null) {
+    const email = match[1].toLowerCase().trim();
+    if (isValidPublicContactEmail(email)) {
+      found.add(email);
+    }
+  }
+
+  const normalizedText = html
+    .replace(/&#64;|&#x40;|&commat;/gi, '@')
+    .replace(/&#46;|&#x2e;/gi, '.')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s*\[at\]\s*|\s*\(at\)\s*|\s*\(a\)\s*|\s*\[a\]\s*/gi, '@')
+    .replace(/\s*\[dot\]\s*|\s*\(dot\)\s*/gi, '.');
+
+  const emailRegex = /\b([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,12})\b/g;
+  while ((match = emailRegex.exec(normalizedText)) !== null) {
+    const email = match[1].toLowerCase().trim();
+    if (isValidPublicContactEmail(email)) {
+      found.add(email);
+    }
+  }
+
+  return Array.from(found);
+}
+
+export function slugifyCourtCircuitName(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+export function belgianRegionFromPostalOrLocation(
+  postalCode = '',
+  locationText = ''
+): 'Bruxelles' | 'Wallonie' | 'Flandre' | 'Belgique' {
+  const cpNum = parseInt(postalCode.trim(), 10);
+  if (!Number.isNaN(cpNum) && cpNum >= 1000 && cpNum <= 9999) {
+    if (cpNum >= 1000 && cpNum <= 1299) return 'Bruxelles';
+    if ((cpNum >= 1300 && cpNum <= 1499) || cpNum >= 4000 && cpNum <= 7999) return 'Wallonie';
+    if ((cpNum >= 1500 && cpNum <= 3999) || cpNum >= 8000 && cpNum <= 9999) return 'Flandre';
+  }
+  const loc = locationText.toLowerCase();
+  if (loc.includes('brux') || loc.includes('brussel') || loc.includes('ixelles') || loc.includes('schaerbeek')) {
+    return 'Bruxelles';
+  }
+  if (
+    loc.includes('wallon') ||
+    loc.includes('liège') ||
+    loc.includes('liege') ||
+    loc.includes('namur') ||
+    loc.includes('charleroi') ||
+    loc.includes('hainaut') ||
+    loc.includes('mons') ||
+    loc.includes('luxembourg') ||
+    loc.includes('tournai') ||
+    loc.includes('verviers') ||
+    loc.includes('ardenne')
+  ) {
+    return 'Wallonie';
+  }
+  if (
+    loc.includes('flandr') ||
+    loc.includes('vlaand') ||
+    loc.includes('gent') ||
+    loc.includes('antwerp') ||
+    loc.includes('anvers') ||
+    loc.includes('leuven') ||
+    loc.includes('brugge') ||
+    loc.includes('hasselt') ||
+    loc.includes('kortrijk')
+  ) {
+    return 'Flandre';
+  }
+  return 'Belgique';
+}
+
+const SHARED_PLATFORM_HOSTS = [
+  'vi.be',
+  'court-circuit.band',
+  'facebook.com',
+  'instagram.com',
+  'youtube.com',
+  'spotify.com',
+  'soundcloud.com',
+  'linktr.ee',
+  'discogs.com',
+  'musicbrainz.org',
+];
+
+const CONTACT_SUBPAGE_PATHS = ['/contact', '/contact/', '/booking', '/about', '/info', '/epk'];
+
+export function buildContactSubpageCandidates(baseUrl: string, html = ''): string[] {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return [];
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  const isSharedPlatform = SHARED_PLATFORM_HOSTS.some(
+    (p) => host === p || host.endsWith(`.${p}`)
+  );
+
+  const normalize = (u: string) => u.replace(/#.*$/, '');
+  const baseNormalized = normalize(parsed.toString()).replace(/\/+$/, '');
+  const candidates = new Set<string>();
+
+  if (html && !isSharedPlatform) {
+    const linkRegex = /<a\b[^>]*href=["']([^"'#]+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let linkMatch: RegExpExecArray | null;
+    while ((linkMatch = linkRegex.exec(html)) !== null) {
+      const href = linkMatch[1].trim();
+      const text = linkMatch[2].replace(/<[^>]+>/g, ' ').toLowerCase();
+      if (!href || href.startsWith('mailto:') || href.startsWith('javascript:') || href.startsWith('tel:')) {
+        continue;
+      }
+      if (!/(contact|booking|about|bio|info|epk|press|band|propos)/i.test(`${href} ${text}`)) {
+        continue;
+      }
+      try {
+        const resolved = new URL(href, parsed);
+        if (resolved.hostname.toLowerCase() !== parsed.hostname.toLowerCase()) continue;
+        if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') continue;
+        const clean = normalize(resolved.toString());
+        if (clean.replace(/\/+$/, '') !== baseNormalized) {
+          candidates.add(clean);
+        }
+      } catch {
+        // Ignore malformed links
+      }
+    }
+  }
+
+  if (!isSharedPlatform) {
+    for (const subPath of CONTACT_SUBPAGE_PATHS) {
+      const target = `${parsed.origin}${subPath}`;
+      if (target.replace(/\/+$/, '') !== baseNormalized) {
+        candidates.add(target);
+      }
+    }
+  }
+
+  return Array.from(candidates).slice(0, 5);
+}
+
+export function isValidPublicContactEmail(email: string): boolean {
+  if (!email || email.length < 6 || email.length > 120) return false;
+  if (!/^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,12}$/.test(email)) {
+    return false;
+  }
+  if (JUNK_EXTENSIONS.test(email)) return false;
+
+  const lower = email.toLowerCase();
+  for (const junk of JUNK_EMAIL_PATTERNS) {
+    if (lower.includes(junk)) return false;
+  }
+  return true;
+}
+
+export function isAgencyEmail(email: string): boolean {
+  const lower = email.toLowerCase();
+  return AGENCY_DOMAINS.some((domain) => lower.endsWith(`@${domain}`) || lower.includes(domain));
+}
+
+export function inferContactRole(email: string, contextText = ''): ContactRole {
+  const combined = `${email} ${contextText}`.toLowerCase();
+  if (
+    combined.includes('book') ||
+    combined.includes('tour') ||
+    combined.includes('agent') ||
+    isAgencyEmail(email)
+  ) {
+    return 'Booking';
+  }
+  if (combined.includes('manage') || combined.includes('mgmt') || combined.includes('mngmt')) {
+    return 'Management';
+  }
+  if (combined.includes('label') || combined.includes('records') || combined.includes('collectif')) {
+    return 'Label / Collectif';
+  }
+  return 'Groupe / Direct';
+}
+
+export function inferBandTier(email: string, contextText = ''): BandTier {
+  const lower = email.toLowerCase();
+  const ctx = contextText.toLowerCase();
+  if (isAgencyEmail(lower) || ctx.includes('live nation') || ctx.includes('toutpartout')) {
+    return 'Établi / Agence';
+  }
+  if (
+    lower.endsWith('@gmail.com') ||
+    lower.endsWith('@hotmail.com') ||
+    lower.endsWith('@hotmail.be') ||
+    lower.endsWith('@outlook.com') ||
+    lower.endsWith('@live.be') ||
+    lower.endsWith('@proton.me') ||
+    ctx.includes('vi.be') ||
+    ctx.includes('court-circuit')
+  ) {
+    return 'Amateur / Émergent';
+  }
+  return 'Semi-Pro / Indé';
+}
+
+export function isRockOrMetalGenre(genre: GenreCategory): boolean {
+  return genre === 'Metal' || genre === 'Rock' || genre === 'Punk / Hardcore';
+}
+
+const GENRE_PRIORITY_ORDER: Record<GenreCategory, number> = {
+  Metal: 0,
+  Rock: 1,
+  'Punk / Hardcore': 2,
+  'Indie / Alt': 3,
+  Electro: 4,
+  'Hip-Hop': 5,
+  'Jazz / Fusion': 6,
+  'Pop / Chanson': 7,
+};
+
+const TIER_PRIORITY_ORDER: Record<BandTier, number> = {
+  'Amateur / Émergent': 0,
+  'Semi-Pro / Indé': 1,
+  'Établi / Agence': 2,
+};
+
+export function sortBandsWithRockMetalPriority(bands: BandRecord[]): BandRecord[] {
+  return [...bands].sort((a, b) => {
+    const tierDiff = (TIER_PRIORITY_ORDER[a.tier] ?? 9) - (TIER_PRIORITY_ORDER[b.tier] ?? 9);
+    if (tierDiff !== 0) return tierDiff;
+    const prioDiff = (GENRE_PRIORITY_ORDER[a.genre] ?? 99) - (GENRE_PRIORITY_ORDER[b.genre] ?? 99);
+    if (prioDiff !== 0) return prioDiff;
+    return a.name.localeCompare(b.name, 'fr');
+  });
+}
+
+export function deduplicateBands(existing: BandRecord[], incoming: BandRecord[]): BandRecord[] {
+  const seenKeys = new Set(
+    existing.map((b) => `${b.name.toLowerCase().trim()}::${b.email.toLowerCase().trim()}`)
+  );
+  const result = [...existing];
+  for (const band of incoming) {
+    const key = `${band.name.toLowerCase().trim()}::${band.email.toLowerCase().trim()}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      result.push(band);
+    }
+  }
+  return result;
+}
+
+export function filterBands(
+  bands: BandRecord[],
+  options: {
+    search?: string;
+    genre?: string;
+    region?: string;
+    status?: string;
+    tier?: string;
+    rockMetalOnly?: boolean;
+  }
+): BandRecord[] {
+  const q = (options.search ?? '').toLowerCase().trim();
+  return bands.filter((band) => {
+    if (options.rockMetalOnly && !isRockOrMetalGenre(band.genre)) {
+      return false;
+    }
+    if (options.genre && options.genre !== 'Tous' && band.genre !== options.genre) {
+      return false;
+    }
+    if (options.region && options.region !== 'Toutes' && band.region !== options.region) {
+      return false;
+    }
+    if (options.status && options.status !== 'Tous' && band.status !== options.status) {
+      return false;
+    }
+    if (options.tier && options.tier !== 'Tous' && band.tier !== options.tier) {
+      return false;
+    }
+    if (q) {
+      const hay = `${band.name} ${band.subgenre} ${band.tier} ${band.city} ${band.region} ${band.email} ${band.contactRole}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+export function buildProductionPitch(
+  band: BandRecord,
+  senderStudio: string,
+  language: 'fr' | 'en' | 'nl'
+): { subject: string; body: string } {
+  const studioName = senderStudio.trim() || 'Votre Studio de Production';
+  if (language === 'en') {
+    return {
+      subject: `Music production / mixing for ${band.name}`,
+      body: `Hi ${band.name} team,\n\nI've been following your ${band.subgenre.toLowerCase()} work from ${band.city} and really appreciate the energy in your sound.\n\nI run ${studioName} and specialize in recording, mixing, and production for Belgian ${band.genre.toLowerCase()} acts. If you're planning an upcoming EP, album, or single, I'd love to send over some recent mixes and discuss how we could elevate your next release.\n\nBest regards,\n${studioName}`,
+    };
+  }
+  if (language === 'nl') {
+    return {
+      subject: `Muziekproductie & mixing voor ${band.name}`,
+      body: `Hallo team van ${band.name},\n\nIk volg jullie ${band.subgenre.toLowerCase()} project uit ${band.city} en waardeer de sound en energie enorm.\n\nVanuit ${studioName} werk ik regelmatig met Belgische ${band.genre.toLowerCase()}-bands aan opname, mixing en productie. Mocht er binnenkort een nieuwe single, EP of album gepland staan, dan stuur ik graag enkele recente producties door om vrijblijvend kennis te maken.\n\nMet vriendelijke groet,\n${studioName}`,
+    };
+  }
+  return {
+    subject: `Collaboration studio & production musicale pour ${band.name}`,
+    body: `Bonjour l'équipe de ${band.name},\n\nJe suis attentivement votre parcours ${band.subgenre.toLowerCase()} depuis ${band.city} et j'apprécie particulièrement la signature sonore de vos sorties.\n\nAvec ${studioName}, j'accompagne des groupes belges (${band.genre.toLowerCase()}) sur l'enregistrement, le mixage, le mastering et la réalisation artistique. Si vous préparez un prochain single, EP ou album, je serais ravi de vous envoyer quelques références récentes et d'échanger sur vos prochains projets.\n\nMusicalement,\n${studioName}`,
+  };
+}
